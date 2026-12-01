@@ -1,0 +1,337 @@
+local module = {}
+
+local Players = game:GetService("Players")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+------------------------------------------------
+-- CONFIG
+------------------------------------------------
+local HUD_NAME = "HUD"
+local ABILITY_NAME = "Virtual Idol!"   -- Backpack Configuration
+
+-- frame name -> key while the ability is equipped, and the fallback without it
+-- (fallback = nil means press nothing)
+local TARGETS = {
+	MikuFrame = { normal = Enum.KeyCode.Three, fallback = Enum.KeyCode.One },
+	KeysFrame = { normal = Enum.KeyCode.One, fallback = nil },
+}
+
+local DELAY = 0.3        -- press this long after the prompt appears
+local COLLAPSE = 0.06    -- same-frame prompts closer than this count as one
+local DEBUG = true
+
+------------------------------------------------
+-- STATE
+------------------------------------------------
+local running = false
+local debugEnabled = DEBUG
+local boundHud = nil
+local hudConn = nil      -- DescendantAdded on the current HUD
+local conns = {}         -- only long-lived connections, closed by Stop()
+
+local lastPressAt = {}   -- key name -> os.clock()
+
+-- weak keys: a destroyed prompt must not stay alive just because we saw it
+local promptFired = setmetatable({}, { __mode = "k" })
+
+------------------------------------------------
+-- HELPERS
+------------------------------------------------
+local function log(...)
+	if not debugEnabled then return end
+
+	local parts = {}
+	for i = 1, select("#", ...) do
+		parts[i] = tostring((select(i, ...)))
+	end
+	print("[keys] " .. table.concat(parts, " "))
+end
+
+local function pressKey(key)
+	local ok = pcall(function()
+		VirtualInputManager:SendKeyEvent(true, key, false, game)
+		task.wait(0.01)
+		VirtualInputManager:SendKeyEvent(false, key, false, game)
+	end)
+
+	if ok then
+		log("pressed " .. key.Name)
+	elseif type(keypress) == "function" then
+		pcall(keypress, key.Name)
+		log("pressed " .. key.Name .. " via keypress")
+	else
+		log("press failed for " .. key.Name)
+	end
+end
+
+-- the ability is a Configuration in the Backpack, so a missing item is the
+-- normal "not equipped" case rather than an error
+local function hasAbility()
+	local backpack = player:FindFirstChild("Backpack")
+	if not backpack then return false end
+
+	local item = backpack:FindFirstChild(ABILITY_NAME)
+	return item ~= nil
+end
+
+-- resolved when the press fires, so an ability used in the meantime is noticed
+local function resolveKey(frameName)
+	local entry = TARGETS[frameName]
+	if not entry then return nil, false end
+
+	if hasAbility() then
+		return entry.normal, false
+	end
+
+	return entry.fallback, true
+end
+
+-- which frame a prompt belongs to
+local function frameNameFor(instance)
+	if not instance or instance.Name ~= "Img" then return nil end
+
+	local parent = instance.Parent
+	if not parent then return nil end
+	if not TARGETS[parent.Name] then return nil end
+
+	return parent.Name
+end
+
+------------------------------------------------
+-- TRIGGER
+------------------------------------------------
+local function schedulePress(frameName, label)
+	local ok, err = pcall(function()
+		task.delay(DELAY, function()
+			if not running then return end
+
+			local key, isFallback = resolveKey(frameName)
+			if not key then
+				log(label .. " -> no key without " .. ABILITY_NAME)
+				return
+			end
+
+			local now = os.clock()
+			local last = lastPressAt[key.Name]
+			if last and (now - last) < COLLAPSE then
+				log("collapsed duplicate for " .. label)
+				return
+			end
+			lastPressAt[key.Name] = now
+
+			log(label .. " -> press " .. key.Name .. (isFallback and " (fallback)" or ""))
+			pressKey(key)
+		end)
+	end)
+
+	if not ok then
+		log("schedule error: " .. tostring(err))
+	end
+end
+
+local function onPrompt(instance, reason)
+	local frameName = frameNameFor(instance)
+	if not frameName then return end
+
+	schedulePress(frameName, frameName .. "." .. instance.Name .. " (" .. reason .. ")")
+end
+
+------------------------------------------------
+-- HOOKING
+------------------------------------------------
+-- A visible prompt needs no listener at all. Only the rare hidden-then-shown case
+-- gets one, and it disconnects itself, so nothing accumulates over a long session.
+local function watchImage(image, pressIfVisible)
+	local okVisible, visible = pcall(function() return image.Visible end)
+	if not okVisible then return end
+
+	if visible then
+		if pressIfVisible then
+			onPrompt(image, "added")
+		end
+		return
+	end
+
+	local visibleConn
+	local destroyedConn
+
+	local function stopWatching()
+		if visibleConn then
+			visibleConn:Disconnect()
+			visibleConn = nil
+		end
+		if destroyedConn then
+			destroyedConn:Disconnect()
+			destroyedConn = nil
+		end
+	end
+
+	local ok, conn = pcall(function()
+		return image:GetPropertyChangedSignal("Visible"):Connect(function()
+			if not running then return end
+			if not image.Parent then return end
+			if not image.Visible then return end
+
+			stopWatching()
+			onPrompt(image, "visible")
+		end)
+	end)
+	if ok then
+		visibleConn = conn
+	end
+
+	local okDestroy, destroyConn = pcall(function()
+		return image.Destroying:Connect(stopWatching)
+	end)
+	if okDestroy then
+		destroyedConn = destroyConn
+	end
+end
+
+local function hookImage(image)
+	if promptFired[image] then return end
+	if not frameNameFor(image) then return end
+
+	promptFired[image] = true
+	watchImage(image, true)
+end
+
+local function onDescendant(instance)
+	if not instance then return end
+	if typeof and typeof(instance) ~= "Instance" then return end
+
+	if instance.Name == "Img" then
+		hookImage(instance)
+	end
+end
+
+local function bindHud(hud)
+	if not hud or boundHud == hud then return end
+
+	if hudConn then
+		pcall(function() hudConn:Disconnect() end)
+		hudConn = nil
+	end
+
+	boundHud = hud
+
+	hudConn = hud.DescendantAdded:Connect(function(instance)
+		if running then
+			onDescendant(instance)
+		end
+	end)
+
+	-- anything already present is stale: watch it, but never press for it
+	local existing = 0
+	for _, instance in ipairs(hud:GetDescendants()) do
+		if instance.Name == "Img" and frameNameFor(instance) and not promptFired[instance] then
+			promptFired[instance] = true
+			watchImage(instance, false)
+			existing = existing + 1
+		end
+	end
+
+	log("bound " .. hud:GetFullName() .. " (" .. existing .. " existing Img)")
+end
+
+local function findHud()
+	local hud = playerGui:FindFirstChild(HUD_NAME)
+	if hud then
+		bindHud(hud)
+	end
+	return hud
+end
+
+------------------------------------------------
+-- PUBLIC API
+------------------------------------------------
+function module.Start()
+	if running then return end
+	running = true
+
+	findHud()
+
+	-- HUD itself can be created after us
+	table.insert(conns, playerGui.ChildAdded:Connect(function(child)
+		if not running then return end
+		if child.Name == HUD_NAME then
+			bindHud(child)
+		end
+	end))
+
+	-- keep looking until it exists
+	task.spawn(function()
+		while running do
+			if not boundHud or not boundHud.Parent then
+				boundHud = nil
+				findHud()
+			end
+			task.wait(1)
+		end
+	end)
+
+	for frameName, entry in pairs(TARGETS) do
+		local fallback = entry.fallback and ("/" .. entry.fallback.Name) or "/none"
+		log("watching " .. HUD_NAME .. "." .. frameName .. " -> " .. entry.normal.Name .. fallback)
+	end
+	log("delay " .. DELAY .. "s")
+end
+
+function module.Stop()
+	running = false
+
+	for _, conn in ipairs(conns) do
+		pcall(function() conn:Disconnect() end)
+	end
+	conns = {}
+
+	if hudConn then
+		pcall(function() hudConn:Disconnect() end)
+		hudConn = nil
+	end
+
+	promptFired = setmetatable({}, { __mode = "k" })
+	lastPressAt = {}
+	boundHud = nil
+
+	log("stopped")
+end
+
+-- lets you confirm nothing is piling up during a long session
+function module.Stats()
+	local prompts = 0
+	for _ in pairs(promptFired) do
+		prompts = prompts + 1
+	end
+
+	return {
+		bound = boundHud ~= nil,
+		running = running,
+		prompts = prompts,
+		connections = #conns + (hudConn and 1 or 0),
+	}
+end
+
+function module.SetDebug(enabled)
+	debugEnabled = enabled and true or false
+end
+
+-- presses the current key for a frame, to confirm input works
+function module.TestPress(frameName)
+	local entry = TARGETS[frameName or "MikuFrame"]
+	if not entry then return false end
+
+	local key = hasAbility() and entry.normal or entry.fallback
+	if not key then
+		log("no key for " .. tostring(frameName))
+		return false
+	end
+
+	pressKey(key)
+	return true
+end
+
+return module
