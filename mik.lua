@@ -29,17 +29,11 @@ local SKIP_EVERY = {
 	KeysFrame = 2,
 }
 
--- character animation -> key sequence, gated on a value inside a Backpack item
--- Leek Spin > .config > Slot3 > NewName = "Rolling Girl"
-local ANIM_COMBOS = {
+-- animation id -> keys to press, with the delay for each (0 = instantly)
+local ANIM_STEPS = {
 	["1461127258"] = {
-		item = "Leek Spin",
-		path = { ".config", "Slot3", "NewName" },
-		value = "Rolling Girl",
-		steps = {
-			{ key = Enum.KeyCode.Two, at = 0 },     -- instantly
-			{ key = Enum.KeyCode.Three, at = 0.1 }, -- 0.1s later
-		},
+		{ key = Enum.KeyCode.Two, at = 0 },
+		{ key = Enum.KeyCode.Three, at = 0.1 },
 	},
 }
 
@@ -56,9 +50,9 @@ local conns = {}         -- only long-lived connections, closed by Stop()
 local lastPressAt = {}   -- key name -> os.clock()
 local promptCount = {}   -- frame name -> prompts seen this round
 
--- animation sources are kept in a weak table so a replaced character is collectible
+-- animation sources are kept in a weak table so a replaced rig is collectible
 local hookedAnimators = setmetatable({}, { __mode = "k" })
-local comboAt = {}       -- animation id -> os.clock() of last trigger
+local animAt = {}        -- animation id -> os.clock() of last trigger
 local hookedHumanoid = nil
 local humanoidConn = nil
 
@@ -155,36 +149,8 @@ local function onPrompt(instance, reason)
 end
 
 ------------------------------------------------
--- CHARACTER ANIMATION COMBOS
+-- ANIMATION KEYS
 ------------------------------------------------
-local function findPath(root, path)
-	local node = root
-	for _, name in ipairs(path) do
-		if not node then return nil end
-		node = node:FindFirstChild(name)
-	end
-	return node
-end
-
--- walks the Backpack item to the required value, e.g.
--- Leek Spin > .config > Slot3 > NewName == "Rolling Girl"
-local function comboRequirementMet(combo)
-	if not combo.item then return true end
-
-	local backpack = player:FindFirstChild("Backpack")
-	if not backpack then return false end
-
-	local item = backpack:FindFirstChild(combo.item)
-	if not item then return false end
-
-	if not combo.path then return true end
-
-	local node = findPath(item, combo.path)
-	if not node then return false end
-
-	return tostring(node.Value) == combo.value
-end
-
 local function onAnimation(track)
 	if not running then return end
 
@@ -194,26 +160,21 @@ local function onAnimation(track)
 	local id = string.match(animation.AnimationId or "", "(%d+)$")
 	if not id then return end
 
-	local combo = ANIM_COMBOS[id]
-	if not combo then return end
+	local steps = ANIM_STEPS[id]
+	if not steps then return end
 
 	local now = os.clock()
-	local last = comboAt[id]
+	local last = animAt[id]
 	if last and (now - last) < ANIM_COOLDOWN then
 		return
 	end
-	comboAt[id] = now
-
-	-- checked once, so pressing 2 using up the ability still lets 3 fire
-	if not comboRequirementMet(combo) then
-		return
-	end
+	animAt[id] = now
 
 	-- delayed steps are scheduled first, so the instant press below cannot
 	-- push their timers back by holding the key
 	local instant = {}
 
-	for _, step in ipairs(combo.steps) do
+	for _, step in ipairs(steps) do
 		local function send()
 			if not running then return end
 			pressKey(step.key)
@@ -243,15 +204,6 @@ local function hookAnimator(animator)
 	end
 end
 
-local function isUnder(object, ancestor)
-	local current = object
-	while current do
-		if current == ancestor then return true end
-		current = current.Parent
-	end
-	return false
-end
-
 -- Humanoid.AnimationPlayed is the reliable source for your own character
 -- (same approach as guy.lua); animator events are kept as a backup.
 local function hookHumanoid(char)
@@ -271,33 +223,43 @@ local function hookHumanoid(char)
 	humanoidConn = humanoid.AnimationPlayed:Connect(onAnimation)
 end
 
--- drops hooks for animators that no longer belong to the current character, so a
--- respawn cannot pile them up
-local function pruneAnimators()
-	local char = player.Character
+local function hookModel(model)
+	if not model then return end
 
-	for animator, conn in pairs(hookedAnimators) do
-		if not char or not isUnder(animator, char) then
-			pcall(function() conn:Disconnect() end)
-			hookedAnimators[animator] = nil
-		end
-	end
-end
-
-local function scanCharacter()
-	if not running then return end
-
-	local char = player.Character
-	if not char then return end
-
-	hookHumanoid(char)
-	pruneAnimators()
-
-	for _, thing in ipairs(char:GetDescendants()) do
+	for _, thing in ipairs(model:GetDescendants()) do
 		if thing:IsA("Animator") then
 			hookAnimator(thing)
 		elseif thing:IsA("AnimationController") and not thing:FindFirstChildOfClass("Animator") then
 			hookAnimator(thing)
+		end
+	end
+end
+
+-- your character, your stand and your Live copy: the animation is caught
+-- wherever the game happens to play it
+local function scanAll()
+	if not running then return end
+
+	local char = player.Character
+	if char then
+		hookHumanoid(char)
+		hookModel(char)
+	end
+
+	local stands = workspace:FindFirstChild("Stands")
+	if stands then
+		hookModel(stands:FindFirstChild(player.Name))
+
+		if char then
+			hookModel(stands:FindFirstChild(char.Name))
+		end
+	end
+
+	local live = workspace:FindFirstChild("Live")
+	if live and char then
+		local copy = live:FindFirstChild(char.Name) or live:FindFirstChild(player.Name)
+		if copy and copy ~= char then
+			hookModel(copy)
 		end
 	end
 end
@@ -421,10 +383,10 @@ function module.Start()
 
 	promptCount = {}
 	lastPressAt = {}
-	comboAt = {}
+	animAt = {}
 
 	findHud()
-	scanCharacter()
+	scanAll()
 
 	-- HUD itself can be created after us
 	table.insert(conns, playerGui.ChildAdded:Connect(function(child)
@@ -438,7 +400,7 @@ function module.Start()
 	table.insert(conns, player.CharacterAdded:Connect(function()
 		task.wait(0.5)
 		if running then
-			scanCharacter()
+			scanAll()
 		end
 	end))
 
@@ -449,24 +411,10 @@ function module.Start()
 				boundHud = nil
 				findHud()
 			end
-			scanCharacter()
+			scanAll()
 			task.wait(1)
 		end
 	end)
-
-	for frameName, entry in pairs(TARGETS) do
-		local fallback = entry.fallback and ("/" .. entry.fallback.Name) or "/none"
-		local skip = SKIP_EVERY[frameName]
-		local skipText = skip and (" | skip every #" .. skip) or ""
-	end
-
-	for id, combo in pairs(ANIM_COMBOS) do
-		local keys = {}
-		for _, step in ipairs(combo.steps) do
-			table.insert(keys, step.key.Name .. "@" .. step.at .. "s")
-		end
-	end
-
 end
 
 function module.Stop()
@@ -496,7 +444,7 @@ function module.Stop()
 	promptFired = setmetatable({}, { __mode = "k" })
 	lastPressAt = {}
 	promptCount = {}
-	comboAt = {}
+	animAt = {}
 	boundHud = nil
 
 end
