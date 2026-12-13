@@ -1,496 +1,168 @@
-local module = {}
+local m = {}
 
 local Players = game:GetService("Players")
-local VirtualInputManager = game:GetService("VirtualInputManager")
+local VIM = game:GetService("VirtualInputManager")
 
 local player = Players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
 
 ------------------------------------------------
--- CONFIG
+-- SETTINGS
 ------------------------------------------------
-local HUD_NAME = "HUD"
-local ABILITY_NAME = "Virtual Idol!"   -- Backpack Configuration
-
--- frame name -> key while the ability is equipped, and the fallback without it
--- (fallback = nil means press nothing)
-local TARGETS = {
-	MikuFrame = { normal = Enum.KeyCode.Three, fallback = Enum.KeyCode.One },
-	KeysFrame = { normal = Enum.KeyCode.One, fallback = nil },
-}
-
-local DELAY = 0.3        -- press this long after the prompt appears
-local COLLAPSE = 0.06    -- same-frame prompts closer than this count as one
-
--- with the ability equipped, every Nth prompt of a frame is skipped on purpose
--- (KeysFrame = 2 -> press the 1st, skip the 2nd, press the 3rd, ...)
--- the counter restarts whenever that frame is recreated for a new round
-local SKIP_EVERY = {
-	KeysFrame = 2,
-}
-
--- animation id -> keys to press, with the delay for each (0 = instantly)
-local ANIM_STEPS = {
-	["1461127258"] = {
-		{ key = Enum.KeyCode.Two, at = 0 },
-		{ key = Enum.KeyCode.Three, at = 0.1 },
-	},
-}
-
-local ANIM_COOLDOWN = 0.2   -- same animation closer than this is treated as one
+local ANIM_START = "1461136875"    -- start move that decides the follow-up
+local ANIM_LAND = "1461137417"     -- landing move that triggers the 3 press
+local SKILL_NAME = "Dynamic Entry"
+local COOLDOWN_READY = 20          -- COOLDOWN value (or missing) means ready
+local DAMAGE_DETECT_WINDOW = 0.5   -- how long after a Damage increase animations matter
 
 ------------------------------------------------
 -- STATE
 ------------------------------------------------
 local running = false
-local boundHud = nil
-local hudConn = nil      -- DescendantAdded on the current HUD
-local conns = {}         -- only long-lived connections, closed by Stop()
+local waitingForLand = false
+local connections = {}
 
-local lastPressAt = {}   -- key name -> os.clock()
-local promptCount = {}   -- frame name -> prompts seen this round
-
--- animation sources are kept in a weak table so a replaced rig is collectible
-local hookedAnimators = setmetatable({}, { __mode = "k" })
-local animAt = {}        -- animation id -> os.clock() of last trigger
-local hookedHumanoid = nil
-local humanoidConn = nil
-
--- weak keys: a destroyed prompt must not stay alive just because we saw it
-local promptFired = setmetatable({}, { __mode = "k" })
+local detectUntil = 0
+local damageHooked = false
+local prevDamage = nil
 
 ------------------------------------------------
--- HELPERS
+-- INPUT HELPERS
 ------------------------------------------------
 local function pressKey(key)
-	local ok = pcall(function()
-		VirtualInputManager:SendKeyEvent(true, key, false, game)
+	pcall(function()
+		VIM:SendKeyEvent(true, key, false, game)
 		task.wait(0.01)
-		VirtualInputManager:SendKeyEvent(false, key, false, game)
+		VIM:SendKeyEvent(false, key, false, game)
 	end)
-
-	if ok then
-	elseif type(keypress) == "function" then
-		pcall(keypress, key.Name)
-	else
-	end
 end
 
--- the ability is a Configuration in the Backpack, so a missing item is the
--- normal "not equipped" case rather than an error
-local function hasAbility(name)
+------------------------------------------------
+-- BACKPACK CHECK
+------------------------------------------------
+-- Abilities live in the Backpack as Configuration objects, not Tools.
+local function getBackpackItem(itemName)
 	local backpack = player:FindFirstChild("Backpack")
-	if not backpack then return false end
-
-	local item = backpack:FindFirstChild(name or ABILITY_NAME)
-	return item ~= nil
-end
-
--- resolved when the press fires, so an ability used in the meantime is noticed
-local function resolveKey(frameName)
-	local entry = TARGETS[frameName]
-	if not entry then return nil, false end
-
-	if hasAbility() then
-		return entry.normal, false
-	end
-
-	return entry.fallback, true
-end
-
--- which frame a prompt belongs to
-local function frameNameFor(instance)
-	if not instance or instance.Name ~= "Img" then return nil end
-
-	local parent = instance.Parent
-	if not parent then return nil end
-	if not TARGETS[parent.Name] then return nil end
-
-	return parent.Name
+	if not backpack then return nil end
+	return backpack:FindFirstChild(itemName)
 end
 
 ------------------------------------------------
--- TRIGGER
+-- DAMAGE DETECTION WINDOW
 ------------------------------------------------
-local function schedulePress(frameName, label)
-	task.delay(DELAY, function()
+local function isDetectionActive()
+	return os.clock() < detectUntil
+end
+
+-- Stats folder > Damage NumberValue: any increase re-arms the 0.5s window.
+local function tryHookDamage()
+	if damageHooked then return true end
+
+	local stats = player:FindFirstChild("Stats")
+	local damage = stats and stats:FindFirstChild("Damage")
+	if not damage or not damage:IsA("NumberValue") then return false end
+
+	damageHooked = true
+	prevDamage = damage.Value
+
+	table.insert(connections, damage.Changed:Connect(function(newValue)
 		if not running then return end
-
-		local key, isFallback = resolveKey(frameName)
-		if not key then
-			return
+		if prevDamage ~= nil and newValue > prevDamage then
+			detectUntil = os.clock() + DAMAGE_DETECT_WINDOW
 		end
+		prevDamage = newValue
+	end))
 
-		local now = os.clock()
-		local last = lastPressAt[key.Name]
-		if last and (now - last) < COLLAPSE then
-			return
-		end
-		lastPressAt[key.Name] = now
-
-		-- only count real prompts: collapsed duplicates returned above
-		local index = (promptCount[frameName] or 0) + 1
-		promptCount[frameName] = index
-
-		local skipEvery = SKIP_EVERY[frameName]
-		if skipEvery and not isFallback and index % skipEvery == 0 then
-			return
-		end
-
-		pressKey(key)
-	end)
-end
-
-local function onPrompt(instance, reason)
-	local frameName = frameNameFor(instance)
-	if not frameName then return end
-
-	schedulePress(frameName, frameName .. "." .. instance.Name .. " (" .. reason .. ")")
+	return true
 end
 
 ------------------------------------------------
--- ANIMATION KEYS
+-- ANIMATION HANDLER
 ------------------------------------------------
-local function onAnimation(track)
+local function onAnimationPlayed(track)
 	if not running then return end
+	if not track or not track.Animation then return end
 
-	local animation = track and track.Animation
-	if not animation then return end
+	local numericId = string.match(track.Animation.AnimationId, "(%d+)$")
+	if not numericId then return end
 
-	local id = string.match(animation.AnimationId or "", "(%d+)$")
-	if not id then return end
+	-- Animations only count while the damage-detection window is armed.
+	if not isDetectionActive() then return end
 
-	local steps = ANIM_STEPS[id]
-	if not steps then return end
+	if numericId == ANIM_START then
+		-- A fresh start cancels any previous pending landing press.
+		waitingForLand = false
 
-	local now = os.clock()
-	local last = animAt[id]
-	if last and (now - last) < ANIM_COOLDOWN then
-		return
-	end
-	animAt[id] = now
+		local skill = getBackpackItem(SKILL_NAME)
+		local cooldown = skill and skill:GetAttribute("COOLDOWN")
 
-	-- delayed steps are scheduled first, so the instant press below cannot
-	-- push their timers back by holding the key
-	local instant = {}
-
-	for _, step in ipairs(steps) do
-		local function send()
-			if not running then return end
-			pressKey(step.key)
-		end
-
-		if (step.at or 0) <= 0 then
-			table.insert(instant, send)
+		-- Missing config, or on cooldown -> press 4. Ready -> wait for landing.
+		if not skill or (cooldown ~= nil and cooldown ~= COOLDOWN_READY) then
+			pressKey(Enum.KeyCode.Four)
 		else
-			task.delay(step.at, send)
+			waitingForLand = true
+		end
+	elseif numericId == ANIM_LAND then
+		if waitingForLand then
+			waitingForLand = false
+			pressKey(Enum.KeyCode.Three)
 		end
 	end
-
-	for _, send in ipairs(instant) do
-		send()
-	end
 end
 
-local function hookAnimator(animator)
-	if hookedAnimators[animator] then return end
-
-	local ok, conn = pcall(function()
-		return animator.AnimationPlayed:Connect(onAnimation)
-	end)
-
-	if ok and conn then
-		hookedAnimators[animator] = conn
-	end
-end
-
--- Humanoid.AnimationPlayed is the reliable source for your own character
--- (same approach as guy.lua); animator events are kept as a backup.
-local function hookHumanoid(char)
+------------------------------------------------
+-- CHARACTER HOOK
+------------------------------------------------
+local function hookCharacter(char)
+	if not char then return end
 	local humanoid = char:FindFirstChildOfClass("Humanoid")
 	if not humanoid then
 		humanoid = char:WaitForChild("Humanoid", 5)
 	end
 	if not humanoid then return end
-	if hookedHumanoid == humanoid and humanoidConn then return end
 
-	if humanoidConn then
-		pcall(function() humanoidConn:Disconnect() end)
-		humanoidConn = nil
-	end
-
-	hookedHumanoid = humanoid
-	humanoidConn = humanoid.AnimationPlayed:Connect(onAnimation)
-end
-
-local function hookModel(model)
-	if not model then return end
-
-	for _, thing in ipairs(model:GetDescendants()) do
-		if thing:IsA("Animator") then
-			hookAnimator(thing)
-		elseif thing:IsA("AnimationController") and not thing:FindFirstChildOfClass("Animator") then
-			hookAnimator(thing)
-		end
-	end
-end
-
--- your character, your stand and your Live copy: the animation is caught
--- wherever the game happens to play it
-local function scanAll()
-	if not running then return end
-
-	local char = player.Character
-	if char then
-		hookHumanoid(char)
-		hookModel(char)
-	end
-
-	local stands = workspace:FindFirstChild("Stands")
-	if stands then
-		hookModel(stands:FindFirstChild(player.Name))
-
-		if char then
-			hookModel(stands:FindFirstChild(char.Name))
-		end
-	end
-
-	local live = workspace:FindFirstChild("Live")
-	if live and char then
-		local copy = live:FindFirstChild(char.Name) or live:FindFirstChild(player.Name)
-		if copy and copy ~= char then
-			hookModel(copy)
-		end
-	end
-end
-
-------------------------------------------------
--- HOOKING
-------------------------------------------------
--- A visible prompt needs no listener at all. Only the rare hidden-then-shown case
--- gets one, and it disconnects itself, so nothing accumulates over a long session.
-local function watchImage(image, pressIfVisible)
-	local okVisible, visible = pcall(function() return image.Visible end)
-	if not okVisible then return end
-
-	if visible then
-		if pressIfVisible then
-			onPrompt(image, "added")
-		end
-		return
-	end
-
-	local visibleConn
-	local destroyedConn
-
-	local function stopWatching()
-		if visibleConn then
-			visibleConn:Disconnect()
-			visibleConn = nil
-		end
-		if destroyedConn then
-			destroyedConn:Disconnect()
-			destroyedConn = nil
-		end
-	end
-
-	local ok, conn = pcall(function()
-		return image:GetPropertyChangedSignal("Visible"):Connect(function()
-			if not running then return end
-			if not image.Parent then return end
-			if not image.Visible then return end
-
-			stopWatching()
-			onPrompt(image, "visible")
-		end)
-	end)
-	if ok then
-		visibleConn = conn
-	end
-
-	local okDestroy, destroyConn = pcall(function()
-		return image.Destroying:Connect(stopWatching)
-	end)
-	if okDestroy then
-		destroyedConn = destroyConn
-	end
-end
-
-local function hookImage(image)
-	if promptFired[image] then return end
-	if not frameNameFor(image) then return end
-
-	promptFired[image] = true
-	watchImage(image, true)
-end
-
-local function onDescendant(instance)
-	if not instance then return end
-	if typeof and typeof(instance) ~= "Instance" then return end
-
-	-- a fresh frame means a new round, so the skip counter starts over
-	if TARGETS[instance.Name] then
-		promptCount[instance.Name] = 0
-	end
-
-	if instance.Name == "Img" then
-		hookImage(instance)
-	end
-end
-
-local function bindHud(hud)
-	if not hud or boundHud == hud then return end
-
-	if hudConn then
-		pcall(function() hudConn:Disconnect() end)
-		hudConn = nil
-	end
-
-	boundHud = hud
-
-	hudConn = hud.DescendantAdded:Connect(function(instance)
-		if running then
-			onDescendant(instance)
-		end
-	end)
-
-	-- anything already present is stale: watch it, but never press for it
-	local existing = 0
-	for _, instance in ipairs(hud:GetDescendants()) do
-		if instance.Name == "Img" and frameNameFor(instance) and not promptFired[instance] then
-			promptFired[instance] = true
-			watchImage(instance, false)
-			existing = existing + 1
-		end
-	end
-
-end
-
-local function findHud()
-	local hud = playerGui:FindFirstChild(HUD_NAME)
-	if hud then
-		bindHud(hud)
-	end
-	return hud
+	table.insert(connections, humanoid.AnimationPlayed:Connect(onAnimationPlayed))
 end
 
 ------------------------------------------------
 -- PUBLIC API
 ------------------------------------------------
-function module.Start()
+function m.Start()
 	if running then return end
 	running = true
+	waitingForLand = false
+	detectUntil = 0
 
-	promptCount = {}
-	lastPressAt = {}
-	animAt = {}
+	if player.Character then
+		hookCharacter(player.Character)
+	end
 
-	findHud()
-	scanAll()
-
-	-- HUD itself can be created after us
-	table.insert(conns, playerGui.ChildAdded:Connect(function(child)
-		if not running then return end
-		if child.Name == HUD_NAME then
-			bindHud(child)
-		end
-	end))
-
-	-- new character means new animators
-	table.insert(conns, player.CharacterAdded:Connect(function()
+	table.insert(connections, player.CharacterAdded:Connect(function(char)
 		task.wait(0.5)
-		if running then
-			scanAll()
-		end
+		hookCharacter(char)
 	end))
 
-	-- keep looking until it exists
+	-- Keep trying to watch Stats > Damage until it's available.
 	task.spawn(function()
 		while running do
-			if not boundHud or not boundHud.Parent then
-				boundHud = nil
-				findHud()
-			end
-			scanAll()
-			task.wait(1)
+			if tryHookDamage() then return end
+			task.wait(0.2)
 		end
 	end)
 end
 
-function module.Stop()
+function m.Stop()
 	running = false
+	waitingForLand = false
+	detectUntil = 0
+	damageHooked = false
+	prevDamage = nil
 
-	for _, conn in ipairs(conns) do
-		pcall(function() conn:Disconnect() end)
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
 	end
-	conns = {}
-
-	if hudConn then
-		pcall(function() hudConn:Disconnect() end)
-		hudConn = nil
-	end
-
-	for _, conn in pairs(hookedAnimators) do
-		pcall(function() conn:Disconnect() end)
-	end
-	hookedAnimators = setmetatable({}, { __mode = "k" })
-
-	if humanoidConn then
-		pcall(function() humanoidConn:Disconnect() end)
-		humanoidConn = nil
-	end
-	hookedHumanoid = nil
-
-	promptFired = setmetatable({}, { __mode = "k" })
-	lastPressAt = {}
-	promptCount = {}
-	animAt = {}
-	boundHud = nil
-
+	connections = {}
 end
 
--- lets you confirm nothing is piling up during a long session
-function module.Stats()
-	local prompts = 0
-	for _ in pairs(promptFired) do
-		prompts = prompts + 1
-	end
-
-	local counts = {}
-	for frameName, count in pairs(promptCount) do
-		counts[frameName] = count
-	end
-
-	local animators = 0
-	for _ in pairs(hookedAnimators) do
-		animators = animators + 1
-	end
-	if humanoidConn then
-		animators = animators + 1
-	end
-
-	return {
-		bound = boundHud ~= nil,
-		running = running,
-		prompts = prompts,
-		counts = counts,
-		animators = animators,
-		connections = #conns + (hudConn and 1 or 0),
-	}
-end
-
--- presses the current key for a frame, to confirm input works
-function module.TestPress(frameName)
-	local entry = TARGETS[frameName or "MikuFrame"]
-	if not entry then return false end
-
-	local key = hasAbility() and entry.normal or entry.fallback
-	if not key then
-		return false
-	end
-
-	pressKey(key)
-	return true
-end
-
-return module
+return m
