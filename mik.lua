@@ -10,6 +10,7 @@ local playerGui = player:WaitForChild("PlayerGui")
 -- CONFIG
 ------------------------------------------------
 local HUD_NAME = "HUD"
+local STAND_FOLDER = "Stands"
 local ABILITY_NAME = "Virtual Idol!"   -- Backpack Configuration
 
 -- frame name -> key while the ability is equipped, and the fallback without it
@@ -30,6 +31,20 @@ local SKIP_EVERY = {
 	KeysFrame = 2,
 }
 
+-- stand animation -> key sequence, only while the named ability is in the Backpack
+-- times are seconds after the animation starts, so 0.2 then 0.4 = 0.2s apart
+local ANIM_COMBOS = {
+	["1461127258"] = {
+		ability = "Rolling Girl",
+		steps = {
+			{ key = Enum.KeyCode.Two, at = 0.2 },
+			{ key = Enum.KeyCode.Three, at = 0.4 },
+		},
+	},
+}
+
+local ANIM_COOLDOWN = 0.5   -- same animation closer than this is treated as one
+
 ------------------------------------------------
 -- STATE
 ------------------------------------------------
@@ -41,6 +56,10 @@ local conns = {}         -- only long-lived connections, closed by Stop()
 
 local lastPressAt = {}   -- key name -> os.clock()
 local promptCount = {}   -- frame name -> prompts seen this round
+
+-- animation sources are kept in a weak table so a replaced stand is collectible
+local hookedAnimators = setmetatable({}, { __mode = "k" })
+local comboAt = {}       -- animation id -> os.clock() of last trigger
 
 -- weak keys: a destroyed prompt must not stay alive just because we saw it
 local promptFired = setmetatable({}, { __mode = "k" })
@@ -77,11 +96,11 @@ end
 
 -- the ability is a Configuration in the Backpack, so a missing item is the
 -- normal "not equipped" case rather than an error
-local function hasAbility()
+local function hasAbility(name)
 	local backpack = player:FindFirstChild("Backpack")
 	if not backpack then return false end
 
-	local item = backpack:FindFirstChild(ABILITY_NAME)
+	local item = backpack:FindFirstChild(name or ABILITY_NAME)
 	return item ~= nil
 end
 
@@ -155,6 +174,112 @@ local function onPrompt(instance, reason)
 	if not frameName then return end
 
 	schedulePress(frameName, frameName .. "." .. instance.Name .. " (" .. reason .. ")")
+end
+
+------------------------------------------------
+-- STAND ANIMATION COMBOS
+------------------------------------------------
+local function findStand()
+	local stands = workspace:FindFirstChild(STAND_FOLDER)
+	if not stands then return nil end
+
+	local stand = stands:FindFirstChild(player.Name)
+	if stand then return stand end
+
+	local char = player.Character
+	if char then
+		return stands:FindFirstChild(char.Name)
+	end
+
+	return nil
+end
+
+local function onAnimation(track)
+	if not running then return end
+
+	local animation = track and track.Animation
+	if not animation then return end
+
+	local id = string.match(animation.AnimationId or "", "(%d+)$")
+	if not id then return end
+
+	local combo = ANIM_COMBOS[id]
+	if not combo then return end
+
+	local now = os.clock()
+	local last = comboAt[id]
+	if last and (now - last) < ANIM_COOLDOWN then
+		return
+	end
+	comboAt[id] = now
+
+	-- checked once, so pressing 2 using up the ability still lets 3 fire
+	if combo.ability and not hasAbility(combo.ability) then
+		log("combo " .. id .. " ignored (no " .. combo.ability .. ")")
+		return
+	end
+
+	log("combo " .. id .. " armed (" .. #combo.steps .. " keys)")
+
+	for _, step in ipairs(combo.steps) do
+		task.delay(step.at, function()
+			if not running then return end
+			log("combo " .. id .. " -> press " .. step.key.Name .. " at " .. step.at .. "s")
+			pressKey(step.key)
+		end)
+	end
+end
+
+local function hookAnimator(animator)
+	if hookedAnimators[animator] then return end
+
+	local ok, conn = pcall(function()
+		return animator.AnimationPlayed:Connect(onAnimation)
+	end)
+
+	if ok and conn then
+		hookedAnimators[animator] = conn
+		log("hooked " .. animator:GetFullName())
+	end
+end
+
+local function isUnder(object, ancestor)
+	local current = object
+	while current do
+		if current == ancestor then return true end
+		current = current.Parent
+	end
+	return false
+end
+
+-- drops hooks for animators that no longer belong to the current stand, so a
+-- stand rebuilt every round cannot pile them up
+local function pruneAnimators()
+	local stand = findStand()
+
+	for animator, conn in pairs(hookedAnimators) do
+		if not stand or not isUnder(animator, stand) then
+			pcall(function() conn:Disconnect() end)
+			hookedAnimators[animator] = nil
+		end
+	end
+end
+
+local function scanStands()
+	if not running then return end
+
+	pruneAnimators()
+
+	local stand = findStand()
+	if not stand then return end
+
+	for _, thing in ipairs(stand:GetDescendants()) do
+		if thing:IsA("Animator") then
+			hookAnimator(thing)
+		elseif thing:IsA("AnimationController") and not thing:FindFirstChildOfClass("Animator") then
+			hookAnimator(thing)
+		end
+	end
 end
 
 ------------------------------------------------
@@ -278,8 +403,10 @@ function module.Start()
 
 	promptCount = {}
 	lastPressAt = {}
+	comboAt = {}
 
 	findHud()
+	scanStands()
 
 	-- HUD itself can be created after us
 	table.insert(conns, playerGui.ChildAdded:Connect(function(child)
@@ -296,6 +423,7 @@ function module.Start()
 				boundHud = nil
 				findHud()
 			end
+			scanStands()
 			task.wait(1)
 		end
 	end)
@@ -306,6 +434,15 @@ function module.Start()
 		local skipText = skip and (" | skip every #" .. skip) or ""
 		log("watching " .. HUD_NAME .. "." .. frameName .. " -> " .. entry.normal.Name .. fallback .. skipText)
 	end
+
+	for id, combo in pairs(ANIM_COMBOS) do
+		local keys = {}
+		for _, step in ipairs(combo.steps) do
+			table.insert(keys, step.key.Name .. "@" .. step.at .. "s")
+		end
+		log("combo " .. id .. " (" .. tostring(combo.ability) .. ") -> " .. table.concat(keys, ", "))
+	end
+
 	log("delay " .. DELAY .. "s")
 end
 
@@ -322,9 +459,14 @@ function module.Stop()
 		hudConn = nil
 	end
 
+	for _, conn in pairs(hookedAnimators) do
+		pcall(function() conn:Disconnect() end)
+	end
+	hookedAnimators = setmetatable({}, { __mode = "k" })
 	promptFired = setmetatable({}, { __mode = "k" })
 	lastPressAt = {}
 	promptCount = {}
+	comboAt = {}
 	boundHud = nil
 
 	log("stopped")
@@ -342,11 +484,17 @@ function module.Stats()
 		counts[frameName] = count
 	end
 
+	local animators = 0
+	for _ in pairs(hookedAnimators) do
+		animators = animators + 1
+	end
+
 	return {
 		bound = boundHud ~= nil,
 		running = running,
 		prompts = prompts,
 		counts = counts,
+		animators = animators,
 		connections = #conns + (hudConn and 1 or 0),
 	}
 end
