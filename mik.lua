@@ -10,7 +10,6 @@ local playerGui = player:WaitForChild("PlayerGui")
 -- CONFIG
 ------------------------------------------------
 local HUD_NAME = "HUD"
-local STAND_FOLDER = "Stands"
 local ABILITY_NAME = "Virtual Idol!"   -- Backpack Configuration
 
 -- frame name -> key while the ability is equipped, and the fallback without it
@@ -31,7 +30,7 @@ local SKIP_EVERY = {
 	KeysFrame = 2,
 }
 
--- stand animation -> key sequence, only while the named ability is in the Backpack
+-- character animation -> key sequence, only while the named ability is in the Backpack
 -- times are seconds after the animation starts, so 0.2 then 0.4 = 0.2s apart
 local ANIM_COMBOS = {
 	["1461127258"] = {
@@ -57,7 +56,7 @@ local conns = {}         -- only long-lived connections, closed by Stop()
 local lastPressAt = {}   -- key name -> os.clock()
 local promptCount = {}   -- frame name -> prompts seen this round
 
--- animation sources are kept in a weak table so a replaced stand is collectible
+-- animation sources are kept in a weak table so a replaced character is collectible
 local hookedAnimators = setmetatable({}, { __mode = "k" })
 local comboAt = {}       -- animation id -> os.clock() of last trigger
 
@@ -177,22 +176,8 @@ local function onPrompt(instance, reason)
 end
 
 ------------------------------------------------
--- STAND ANIMATION COMBOS
+-- CHARACTER ANIMATION COMBOS
 ------------------------------------------------
-local function findStand()
-	local stands = workspace:FindFirstChild(STAND_FOLDER)
-	if not stands then return nil end
-
-	local stand = stands:FindFirstChild(player.Name)
-	if stand then return stand end
-
-	local char = player.Character
-	if char then
-		return stands:FindFirstChild(char.Name)
-	end
-
-	return nil
-end
 
 local function onAnimation(track)
 	if not running then return end
@@ -252,28 +237,28 @@ local function isUnder(object, ancestor)
 	return false
 end
 
--- drops hooks for animators that no longer belong to the current stand, so a
--- stand rebuilt every round cannot pile them up
+-- drops hooks for animators that no longer belong to the current character, so a
+-- respawn cannot pile them up
 local function pruneAnimators()
-	local stand = findStand()
+	local char = player.Character
 
 	for animator, conn in pairs(hookedAnimators) do
-		if not stand or not isUnder(animator, stand) then
+		if not char or not isUnder(animator, char) then
 			pcall(function() conn:Disconnect() end)
 			hookedAnimators[animator] = nil
 		end
 	end
 end
 
-local function scanStands()
+local function scanCharacter()
 	if not running then return end
 
 	pruneAnimators()
 
-	local stand = findStand()
-	if not stand then return end
+	local char = player.Character
+	if not char then return end
 
-	for _, thing in ipairs(stand:GetDescendants()) do
+	for _, thing in ipairs(char:GetDescendants()) do
 		if thing:IsA("Animator") then
 			hookAnimator(thing)
 		elseif thing:IsA("AnimationController") and not thing:FindFirstChildOfClass("Animator") then
@@ -406,13 +391,21 @@ function module.Start()
 	comboAt = {}
 
 	findHud()
-	scanStands()
+	scanCharacter()
 
 	-- HUD itself can be created after us
 	table.insert(conns, playerGui.ChildAdded:Connect(function(child)
 		if not running then return end
 		if child.Name == HUD_NAME then
 			bindHud(child)
+		end
+	end))
+
+	-- new character means new animators
+	table.insert(conns, player.CharacterAdded:Connect(function()
+		task.wait(0.5)
+		if running then
+			scanCharacter()
 		end
 	end))
 
@@ -423,7 +416,7 @@ function module.Start()
 				boundHud = nil
 				findHud()
 			end
-			scanStands()
+			scanCharacter()
 			task.wait(1)
 		end
 	end)
@@ -443,6 +436,7 @@ function module.Start()
 		log("combo " .. id .. " (" .. tostring(combo.ability) .. ") -> " .. table.concat(keys, ", "))
 	end
 
+	log("character animations hooked: " .. module.Stats().animators)
 	log("delay " .. DELAY .. "s")
 end
 
