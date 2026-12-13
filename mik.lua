@@ -21,7 +21,6 @@ local TARGETS = {
 
 local DELAY = 0.3        -- press this long after the prompt appears
 local COLLAPSE = 0.06    -- same-frame prompts closer than this count as one
-local DEBUG = true
 
 -- with the ability equipped, every Nth prompt of a frame is skipped on purpose
 -- (KeysFrame = 2 -> press the 1st, skip the 2nd, press the 3rd, ...)
@@ -30,11 +29,13 @@ local SKIP_EVERY = {
 	KeysFrame = 2,
 }
 
--- character animation -> key sequence, only while the named ability is in the Backpack
--- times are seconds after the animation starts, so 0.2 then 0.4 = 0.2s apart
+-- character animation -> key sequence, gated on a value inside a Backpack item
+-- Leek Spin > .config > Slot3 > NewName = "Rolling Girl"
 local ANIM_COMBOS = {
 	["1461127258"] = {
-		ability = "Rolling Girl",
+		item = "Leek Spin",
+		path = { ".config", "Slot3", "NewName" },
+		value = "Rolling Girl",
 		steps = {
 			{ key = Enum.KeyCode.Two, at = 0 },     -- instantly
 			{ key = Enum.KeyCode.Three, at = 0.1 }, -- 0.1s later
@@ -48,7 +49,6 @@ local ANIM_COOLDOWN = 0.2   -- same animation closer than this is treated as one
 -- STATE
 ------------------------------------------------
 local running = false
-local debugEnabled = DEBUG
 local boundHud = nil
 local hudConn = nil      -- DescendantAdded on the current HUD
 local conns = {}         -- only long-lived connections, closed by Stop()
@@ -59,7 +59,6 @@ local promptCount = {}   -- frame name -> prompts seen this round
 -- animation sources are kept in a weak table so a replaced character is collectible
 local hookedAnimators = setmetatable({}, { __mode = "k" })
 local comboAt = {}       -- animation id -> os.clock() of last trigger
-local seenAnims = {}     -- animation id -> true (debug logging)
 local hookedHumanoid = nil
 local humanoidConn = nil
 
@@ -69,16 +68,6 @@ local promptFired = setmetatable({}, { __mode = "k" })
 ------------------------------------------------
 -- HELPERS
 ------------------------------------------------
-local function log(...)
-	if not debugEnabled then return end
-
-	local parts = {}
-	for i = 1, select("#", ...) do
-		parts[i] = tostring((select(i, ...)))
-	end
-	print("[keys] " .. table.concat(parts, " "))
-end
-
 local function pressKey(key)
 	local ok = pcall(function()
 		VirtualInputManager:SendKeyEvent(true, key, false, game)
@@ -87,12 +76,9 @@ local function pressKey(key)
 	end)
 
 	if ok then
-		log("pressed " .. key.Name)
 	elseif type(keypress) == "function" then
 		pcall(keypress, key.Name)
-		log("pressed " .. key.Name .. " via keypress")
 	else
-		log("press failed for " .. key.Name)
 	end
 end
 
@@ -133,42 +119,32 @@ end
 -- TRIGGER
 ------------------------------------------------
 local function schedulePress(frameName, label)
-	local ok, err = pcall(function()
-		task.delay(DELAY, function()
-			if not running then return end
+	task.delay(DELAY, function()
+		if not running then return end
 
-			local key, isFallback = resolveKey(frameName)
-			if not key then
-				log(label .. " -> no key without " .. ABILITY_NAME)
-				return
-			end
+		local key, isFallback = resolveKey(frameName)
+		if not key then
+			return
+		end
 
-			local now = os.clock()
-			local last = lastPressAt[key.Name]
-			if last and (now - last) < COLLAPSE then
-				log("collapsed duplicate for " .. label)
-				return
-			end
-			lastPressAt[key.Name] = now
+		local now = os.clock()
+		local last = lastPressAt[key.Name]
+		if last and (now - last) < COLLAPSE then
+			return
+		end
+		lastPressAt[key.Name] = now
 
-			-- only count real prompts: collapsed duplicates returned above
-			local index = (promptCount[frameName] or 0) + 1
-			promptCount[frameName] = index
+		-- only count real prompts: collapsed duplicates returned above
+		local index = (promptCount[frameName] or 0) + 1
+		promptCount[frameName] = index
 
-			local skipEvery = SKIP_EVERY[frameName]
-			if skipEvery and not isFallback and index % skipEvery == 0 then
-				log(label .. " -> skipped on purpose (#" .. index .. ")")
-				return
-			end
+		local skipEvery = SKIP_EVERY[frameName]
+		if skipEvery and not isFallback and index % skipEvery == 0 then
+			return
+		end
 
-			log(label .. " -> press " .. key.Name .. (isFallback and " (fallback)" or "") .. " (#" .. index .. ")")
-			pressKey(key)
-		end)
+		pressKey(key)
 	end)
-
-	if not ok then
-		log("schedule error: " .. tostring(err))
-	end
 end
 
 local function onPrompt(instance, reason)
@@ -181,6 +157,33 @@ end
 ------------------------------------------------
 -- CHARACTER ANIMATION COMBOS
 ------------------------------------------------
+local function findPath(root, path)
+	local node = root
+	for _, name in ipairs(path) do
+		if not node then return nil end
+		node = node:FindFirstChild(name)
+	end
+	return node
+end
+
+-- walks the Backpack item to the required value, e.g.
+-- Leek Spin > .config > Slot3 > NewName == "Rolling Girl"
+local function comboRequirementMet(combo)
+	if not combo.item then return true end
+
+	local backpack = player:FindFirstChild("Backpack")
+	if not backpack then return false end
+
+	local item = backpack:FindFirstChild(combo.item)
+	if not item then return false end
+
+	if not combo.path then return true end
+
+	local node = findPath(item, combo.path)
+	if not node then return false end
+
+	return tostring(node.Value) == combo.value
+end
 
 local function onAnimation(track)
 	if not running then return end
@@ -190,12 +193,6 @@ local function onAnimation(track)
 
 	local id = string.match(animation.AnimationId or "", "(%d+)$")
 	if not id then return end
-
-	-- first sighting of each animation, so a wrong id is visible in the console
-	if not seenAnims[id] then
-		seenAnims[id] = true
-		log("animation " .. id .. (ANIM_COMBOS[id] and "  <== COMBO" or ""))
-	end
 
 	local combo = ANIM_COMBOS[id]
 	if not combo then return end
@@ -208,12 +205,9 @@ local function onAnimation(track)
 	comboAt[id] = now
 
 	-- checked once, so pressing 2 using up the ability still lets 3 fire
-	if combo.ability and not hasAbility(combo.ability) then
-		log("combo " .. id .. " ignored (no " .. combo.ability .. ")")
+	if not comboRequirementMet(combo) then
 		return
 	end
-
-	log("combo " .. id .. " armed (" .. #combo.steps .. " keys)")
 
 	-- delayed steps are scheduled first, so the instant press below cannot
 	-- push their timers back by holding the key
@@ -222,7 +216,6 @@ local function onAnimation(track)
 	for _, step in ipairs(combo.steps) do
 		local function send()
 			if not running then return end
-			log("combo " .. id .. " -> press " .. step.key.Name .. " at " .. step.at .. "s")
 			pressKey(step.key)
 		end
 
@@ -247,7 +240,6 @@ local function hookAnimator(animator)
 
 	if ok and conn then
 		hookedAnimators[animator] = conn
-		log("hooked " .. animator:GetFullName())
 	end
 end
 
@@ -277,7 +269,6 @@ local function hookHumanoid(char)
 
 	hookedHumanoid = humanoid
 	humanoidConn = humanoid.AnimationPlayed:Connect(onAnimation)
-	log("hooked " .. humanoid:GetFullName())
 end
 
 -- drops hooks for animators that no longer belong to the current character, so a
@@ -378,7 +369,6 @@ local function onDescendant(instance)
 	-- a fresh frame means a new round, so the skip counter starts over
 	if TARGETS[instance.Name] then
 		promptCount[instance.Name] = 0
-		log("new " .. instance.Name .. ", prompt count reset")
 	end
 
 	if instance.Name == "Img" then
@@ -412,7 +402,6 @@ local function bindHud(hud)
 		end
 	end
 
-	log("bound " .. hud:GetFullName() .. " (" .. existing .. " existing Img)")
 end
 
 local function findHud()
@@ -469,7 +458,6 @@ function module.Start()
 		local fallback = entry.fallback and ("/" .. entry.fallback.Name) or "/none"
 		local skip = SKIP_EVERY[frameName]
 		local skipText = skip and (" | skip every #" .. skip) or ""
-		log("watching " .. HUD_NAME .. "." .. frameName .. " -> " .. entry.normal.Name .. fallback .. skipText)
 	end
 
 	for id, combo in pairs(ANIM_COMBOS) do
@@ -477,11 +465,8 @@ function module.Start()
 		for _, step in ipairs(combo.steps) do
 			table.insert(keys, step.key.Name .. "@" .. step.at .. "s")
 		end
-		log("combo " .. id .. " (" .. tostring(combo.ability) .. ") -> " .. table.concat(keys, ", "))
 	end
 
-	log("character animations hooked: " .. module.Stats().animators)
-	log("delay " .. DELAY .. "s")
 end
 
 function module.Stop()
@@ -512,10 +497,8 @@ function module.Stop()
 	lastPressAt = {}
 	promptCount = {}
 	comboAt = {}
-	seenAnims = {}
 	boundHud = nil
 
-	log("stopped")
 end
 
 -- lets you confirm nothing is piling up during a long session
@@ -548,10 +531,6 @@ function module.Stats()
 	}
 end
 
-function module.SetDebug(enabled)
-	debugEnabled = enabled and true or false
-end
-
 -- presses the current key for a frame, to confirm input works
 function module.TestPress(frameName)
 	local entry = TARGETS[frameName or "MikuFrame"]
@@ -559,7 +538,6 @@ function module.TestPress(frameName)
 
 	local key = hasAbility() and entry.normal or entry.fallback
 	if not key then
-		log("no key for " .. tostring(frameName))
 		return false
 	end
 
