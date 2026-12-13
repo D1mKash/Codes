@@ -23,6 +23,13 @@ local DELAY = 0.3        -- press this long after the prompt appears
 local COLLAPSE = 0.06    -- same-frame prompts closer than this count as one
 local DEBUG = true
 
+-- with the ability equipped, every Nth prompt of a frame is skipped on purpose
+-- (KeysFrame = 2 -> press the 1st, skip the 2nd, press the 3rd, ...)
+-- the counter restarts whenever that frame is recreated for a new round
+local SKIP_EVERY = {
+	KeysFrame = 2,
+}
+
 ------------------------------------------------
 -- STATE
 ------------------------------------------------
@@ -33,6 +40,7 @@ local hudConn = nil      -- DescendantAdded on the current HUD
 local conns = {}         -- only long-lived connections, closed by Stop()
 
 local lastPressAt = {}   -- key name -> os.clock()
+local promptCount = {}   -- frame name -> prompts seen this round
 
 -- weak keys: a destroyed prompt must not stay alive just because we saw it
 local promptFired = setmetatable({}, { __mode = "k" })
@@ -122,7 +130,17 @@ local function schedulePress(frameName, label)
 			end
 			lastPressAt[key.Name] = now
 
-			log(label .. " -> press " .. key.Name .. (isFallback and " (fallback)" or ""))
+			-- only count real prompts: collapsed duplicates returned above
+			local index = (promptCount[frameName] or 0) + 1
+			promptCount[frameName] = index
+
+			local skipEvery = SKIP_EVERY[frameName]
+			if skipEvery and not isFallback and index % skipEvery == 0 then
+				log(label .. " -> skipped on purpose (#" .. index .. ")")
+				return
+			end
+
+			log(label .. " -> press " .. key.Name .. (isFallback and " (fallback)" or "") .. " (#" .. index .. ")")
 			pressKey(key)
 		end)
 	end)
@@ -203,6 +221,12 @@ local function onDescendant(instance)
 	if not instance then return end
 	if typeof and typeof(instance) ~= "Instance" then return end
 
+	-- a fresh frame means a new round, so the skip counter starts over
+	if TARGETS[instance.Name] then
+		promptCount[instance.Name] = 0
+		log("new " .. instance.Name .. ", prompt count reset")
+	end
+
 	if instance.Name == "Img" then
 		hookImage(instance)
 	end
@@ -252,6 +276,9 @@ function module.Start()
 	if running then return end
 	running = true
 
+	promptCount = {}
+	lastPressAt = {}
+
 	findHud()
 
 	-- HUD itself can be created after us
@@ -275,7 +302,9 @@ function module.Start()
 
 	for frameName, entry in pairs(TARGETS) do
 		local fallback = entry.fallback and ("/" .. entry.fallback.Name) or "/none"
-		log("watching " .. HUD_NAME .. "." .. frameName .. " -> " .. entry.normal.Name .. fallback)
+		local skip = SKIP_EVERY[frameName]
+		local skipText = skip and (" | skip every #" .. skip) or ""
+		log("watching " .. HUD_NAME .. "." .. frameName .. " -> " .. entry.normal.Name .. fallback .. skipText)
 	end
 	log("delay " .. DELAY .. "s")
 end
@@ -295,6 +324,7 @@ function module.Stop()
 
 	promptFired = setmetatable({}, { __mode = "k" })
 	lastPressAt = {}
+	promptCount = {}
 	boundHud = nil
 
 	log("stopped")
@@ -307,10 +337,16 @@ function module.Stats()
 		prompts = prompts + 1
 	end
 
+	local counts = {}
+	for frameName, count in pairs(promptCount) do
+		counts[frameName] = count
+	end
+
 	return {
 		bound = boundHud ~= nil,
 		running = running,
 		prompts = prompts,
+		counts = counts,
 		connections = #conns + (hudConn and 1 or 0),
 	}
 end
