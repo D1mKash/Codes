@@ -59,6 +59,9 @@ local promptCount = {}   -- frame name -> prompts seen this round
 -- animation sources are kept in a weak table so a replaced character is collectible
 local hookedAnimators = setmetatable({}, { __mode = "k" })
 local comboAt = {}       -- animation id -> os.clock() of last trigger
+local seenAnims = {}     -- animation id -> true (debug logging)
+local hookedHumanoid = nil
+local humanoidConn = nil
 
 -- weak keys: a destroyed prompt must not stay alive just because we saw it
 local promptFired = setmetatable({}, { __mode = "k" })
@@ -188,6 +191,12 @@ local function onAnimation(track)
 	local id = string.match(animation.AnimationId or "", "(%d+)$")
 	if not id then return end
 
+	-- first sighting of each animation, so a wrong id is visible in the console
+	if not seenAnims[id] then
+		seenAnims[id] = true
+		log("animation " .. id .. (ANIM_COMBOS[id] and "  <== COMBO" or ""))
+	end
+
 	local combo = ANIM_COMBOS[id]
 	if not combo then return end
 
@@ -237,6 +246,26 @@ local function isUnder(object, ancestor)
 	return false
 end
 
+-- Humanoid.AnimationPlayed is the reliable source for your own character
+-- (same approach as guy.lua); animator events are kept as a backup.
+local function hookHumanoid(char)
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		humanoid = char:WaitForChild("Humanoid", 5)
+	end
+	if not humanoid then return end
+	if hookedHumanoid == humanoid and humanoidConn then return end
+
+	if humanoidConn then
+		pcall(function() humanoidConn:Disconnect() end)
+		humanoidConn = nil
+	end
+
+	hookedHumanoid = humanoid
+	humanoidConn = humanoid.AnimationPlayed:Connect(onAnimation)
+	log("hooked " .. humanoid:GetFullName())
+end
+
 -- drops hooks for animators that no longer belong to the current character, so a
 -- respawn cannot pile them up
 local function pruneAnimators()
@@ -253,10 +282,11 @@ end
 local function scanCharacter()
 	if not running then return end
 
-	pruneAnimators()
-
 	local char = player.Character
 	if not char then return end
+
+	hookHumanoid(char)
+	pruneAnimators()
 
 	for _, thing in ipairs(char:GetDescendants()) do
 		if thing:IsA("Animator") then
@@ -457,10 +487,18 @@ function module.Stop()
 		pcall(function() conn:Disconnect() end)
 	end
 	hookedAnimators = setmetatable({}, { __mode = "k" })
+
+	if humanoidConn then
+		pcall(function() humanoidConn:Disconnect() end)
+		humanoidConn = nil
+	end
+	hookedHumanoid = nil
+
 	promptFired = setmetatable({}, { __mode = "k" })
 	lastPressAt = {}
 	promptCount = {}
 	comboAt = {}
+	seenAnims = {}
 	boundHud = nil
 
 	log("stopped")
@@ -480,6 +518,9 @@ function module.Stats()
 
 	local animators = 0
 	for _ in pairs(hookedAnimators) do
+		animators = animators + 1
+	end
+	if humanoidConn then
 		animators = animators + 1
 	end
 
