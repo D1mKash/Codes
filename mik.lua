@@ -36,13 +36,13 @@ local ANIM_COMBOS = {
 	["1461127258"] = {
 		ability = "Rolling Girl",
 		steps = {
-			{ key = Enum.KeyCode.Two, at = 0.2 },
-			{ key = Enum.KeyCode.Three, at = 0.4 },
+			{ key = Enum.KeyCode.Two, at = 0 },     -- instantly
+			{ key = Enum.KeyCode.Three, at = 0.1 }, -- 0.1s later
 		},
 	},
 }
 
-local ANIM_COOLDOWN = 0.5   -- same animation closer than this is treated as one
+local ANIM_COOLDOWN = 0.2   -- same animation closer than this is treated as one
 
 ------------------------------------------------
 -- STATE
@@ -215,12 +215,26 @@ local function onAnimation(track)
 
 	log("combo " .. id .. " armed (" .. #combo.steps .. " keys)")
 
+	-- delayed steps are scheduled first, so the instant press below cannot
+	-- push their timers back by holding the key
+	local instant = {}
+
 	for _, step in ipairs(combo.steps) do
-		task.delay(step.at, function()
+		local function send()
 			if not running then return end
 			log("combo " .. id .. " -> press " .. step.key.Name .. " at " .. step.at .. "s")
 			pressKey(step.key)
-		end)
+		end
+
+		if (step.at or 0) <= 0 then
+			table.insert(instant, send)
+		else
+			task.delay(step.at, send)
+		end
+	end
+
+	for _, send in ipairs(instant) do
+		send()
 	end
 end
 
