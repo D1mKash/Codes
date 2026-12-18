@@ -73,8 +73,12 @@ local damageUntil = 0    -- os.clock() until which animations count
 local damageConn = nil
 local damageSource = nil
 local healthConn = nil
+local healthHumanoid = nil
 local pendingAnim = nil  -- { id, at } waiting for the damage stat to update
 local fireAnimation
+
+local watchedChar = nil
+local charConns = {}
 
 -- weak keys: a destroyed prompt must not stay alive just because we saw it
 local promptFired = setmetatable({}, { __mode = "k" })
@@ -211,11 +215,14 @@ local function watchDamageValue(value)
 end
 
 local function watchHealth(humanoid)
+	if healthHumanoid == humanoid and healthConn then return end
+
 	if healthConn then
 		pcall(function() healthConn:Disconnect() end)
 		healthConn = nil
 	end
 
+	healthHumanoid = humanoid
 	local previous = humanoid.Health
 
 	healthConn = humanoid.HealthChanged:Connect(function(newHealth)
@@ -227,9 +234,18 @@ local function watchHealth(humanoid)
 	end)
 end
 
+local function isUnderPlayer(instance)
+	local node = instance
+	while node do
+		if node == player then return true end
+		node = node.Parent
+	end
+	return false
+end
+
 -- Stats.Damage is what guy.lua uses; health is the fallback
 local function setupDamage()
-	if damageSource and damageSource.Parent then return end
+	if damageSource and isUnderPlayer(damageSource) then return end
 
 	local stats = player:FindFirstChild("Stats")
 	local damage = stats and stats:FindFirstChild("Damage")
@@ -326,11 +342,9 @@ end
 
 -- Humanoid.AnimationPlayed is the reliable source for your own character
 -- (same approach as guy.lua); animator events are kept as a backup.
+-- Never yields: if the Humanoid is not in yet, watchCharacter() catches it.
 local function hookHumanoid(char)
 	local humanoid = char:FindFirstChildOfClass("Humanoid")
-	if not humanoid then
-		humanoid = char:WaitForChild("Humanoid", 5)
-	end
 	if not humanoid then return end
 	if hookedHumanoid == humanoid and humanoidConn then return end
 
@@ -355,6 +369,36 @@ local function hookModel(model)
 	end
 end
 
+-- the character is built piece by piece, so catch the Humanoid / Animator the
+-- moment they are added instead of waiting for the next rescan
+local function watchCharacter(char)
+	if char == watchedChar then return end
+
+	for _, conn in ipairs(charConns) do
+		pcall(function() conn:Disconnect() end)
+	end
+	charConns = {}
+	watchedChar = char
+
+	local ok, conn = pcall(function()
+		return char.DescendantAdded:Connect(function(thing)
+			if not running then return end
+
+			if thing:IsA("Humanoid") then
+				hookHumanoid(char)
+			elseif thing:IsA("Animator") then
+				hookAnimator(thing)
+			elseif thing:IsA("AnimationController") and not thing:FindFirstChildOfClass("Animator") then
+				hookAnimator(thing)
+			end
+		end)
+	end)
+
+	if ok and conn then
+		table.insert(charConns, conn)
+	end
+end
+
 -- your character, your stand and your Live copy: the animation is caught
 -- wherever the game happens to play it
 local function scanAll()
@@ -362,6 +406,7 @@ local function scanAll()
 
 	local char = player.Character
 	if char then
+		watchCharacter(char)
 		hookHumanoid(char)
 		hookModel(char)
 	end
@@ -519,13 +564,19 @@ function module.Start()
 		end
 	end))
 
-	-- new character means new animators and a new humanoid to watch
+	-- new character: hook straight away, then re-check once it is fully built
 	table.insert(conns, player.CharacterAdded:Connect(function()
-		task.wait(0.5)
-		if running then
-			scanAll()
-			setupDamage()
-		end
+		if not running then return end
+
+		scanAll()
+		setupDamage()
+
+		task.delay(0.5, function()
+			if running then
+				scanAll()
+				setupDamage()
+			end
+		end)
 	end))
 
 	-- keep looking until it exists
@@ -576,6 +627,14 @@ function module.Stop()
 		pcall(function() healthConn:Disconnect() end)
 		healthConn = nil
 	end
+	healthHumanoid = nil
+
+	for _, conn in ipairs(charConns) do
+		pcall(function() conn:Disconnect() end)
+	end
+	charConns = {}
+	watchedChar = nil
+
 	damageUntil = 0
 	pendingAnim = nil
 
