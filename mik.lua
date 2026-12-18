@@ -45,11 +45,12 @@ local RELEASE_CLICK_BEFORE = {
 	["1461127258"] = true,
 }
 
-local ANIM_COOLDOWN = 0.2   -- same animation closer than this is treated as one
+local ANIM_COOLDOWN = 0.05  -- same-frame duplicate events (Humanoid + Animator)
 
 -- guy.lua style gate: animations only count for a moment after you take damage
 local REQUIRE_DAMAGE = true
 local DAMAGE_WINDOW = 0.5
+local DAMAGE_GRACE = 0.35   -- an animation this long BEFORE the hit still counts
 
 ------------------------------------------------
 -- STATE
@@ -72,6 +73,8 @@ local damageUntil = 0    -- os.clock() until which animations count
 local damageConn = nil
 local damageSource = nil
 local healthConn = nil
+local pendingAnim = nil  -- { id, at } waiting for the damage stat to update
+local fireAnimation
 
 -- weak keys: a destroyed prompt must not stay alive just because we saw it
 local promptFired = setmetatable({}, { __mode = "k" })
@@ -174,7 +177,19 @@ end
 -- DAMAGE WINDOW (guy.lua style)
 ------------------------------------------------
 local function onDamageTaken()
-	damageUntil = os.clock() + DAMAGE_WINDOW
+	local now = os.clock()
+	damageUntil = now + DAMAGE_WINDOW
+
+	-- the animation often arrives a frame or two before the stat updates
+	local pending = pendingAnim
+	if pending then
+		pendingAnim = nil
+
+		if (now - pending.at) <= DAMAGE_GRACE and ANIM_STEPS[pending.id] then
+			animAt[pending.id] = now
+			fireAnimation(pending.id)
+		end
+	end
 end
 
 local function watchDamageValue(value)
@@ -238,29 +253,9 @@ end
 ------------------------------------------------
 -- ANIMATION KEYS
 ------------------------------------------------
-local function onAnimation(track)
-	if not running then return end
-
-	local animation = track and track.Animation
-	if not animation then return end
-
-	local id = string.match(animation.AnimationId or "", "(%d+)$")
-	if not id then return end
-
+fireAnimation = function(id)
 	local steps = ANIM_STEPS[id]
 	if not steps then return end
-
-	-- only reacts for a moment after you take damage
-	if REQUIRE_DAMAGE and os.clock() > damageUntil then
-		return
-	end
-
-	local now = os.clock()
-	local last = animAt[id]
-	if last and (now - last) < ANIM_COOLDOWN then
-		return
-	end
-	animAt[id] = now
 
 	-- drop a held left click first, so the ability does not fire while holding M1
 	if RELEASE_CLICK_BEFORE[id] then
@@ -287,6 +282,34 @@ local function onAnimation(track)
 	for _, send in ipairs(instant) do
 		send()
 	end
+end
+
+local function onAnimation(track)
+	if not running then return end
+
+	local animation = track and track.Animation
+	if not animation then return end
+
+	local id = string.match(animation.AnimationId or "", "(%d+)$")
+	if not id then return end
+
+	if not ANIM_STEPS[id] then return end
+
+	local now = os.clock()
+	local last = animAt[id]
+	if last and (now - last) < ANIM_COOLDOWN then
+		return
+	end
+
+	-- only reacts for a moment after you take damage; if the hit has not
+	-- landed yet, wait briefly for it instead of dropping the animation
+	if REQUIRE_DAMAGE and now > damageUntil then
+		pendingAnim = { id = id, at = now }
+		return
+	end
+
+	animAt[id] = now
+	fireAnimation(id)
 end
 
 local function hookAnimator(animator)
@@ -482,6 +505,7 @@ function module.Start()
 	lastPressAt = {}
 	animAt = {}
 	damageUntil = 0
+	pendingAnim = nil
 
 	findHud()
 	scanAll()
@@ -553,6 +577,7 @@ function module.Stop()
 		healthConn = nil
 	end
 	damageUntil = 0
+	pendingAnim = nil
 
 	promptFired = setmetatable({}, { __mode = "k" })
 	lastPressAt = {}
