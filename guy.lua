@@ -13,6 +13,7 @@ local ANIM_LAND = "1461137417"     -- landing move that triggers the 3 press
 local SKILL_NAME = "Dynamic Entry"
 local COOLDOWN_READY = 20          -- COOLDOWN value (or missing) means ready
 local DAMAGE_DETECT_WINDOW = 0.5   -- how long after a Damage increase animations matter
+local LAND_PRESS_DELAY = 0.3       -- delay before pressing 3 after the landing animation
 
 ------------------------------------------------
 -- STATE
@@ -104,7 +105,11 @@ local function onAnimationPlayed(track)
 	elseif numericId == ANIM_LAND then
 		if waitingForLand then
 			waitingForLand = false
-			pressKey(Enum.KeyCode.Three)
+			task.delay(LAND_PRESS_DELAY, function()
+				if running then
+					pressKey(Enum.KeyCode.Three)
+				end
+			end)
 		end
 	end
 end
