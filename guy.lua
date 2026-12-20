@@ -92,7 +92,7 @@ local function onAnimationPlayed(track)
 		local cooldown = skill and skill:GetAttribute("COOLDOWN")
 
 		if not skill or (cooldown ~= nil and cooldown ~= COOLDOWN_READY) then
-			task.delay(0.2, function()
+			task.delay(0.1, function()
 				if running then
 					pressKey(Enum.KeyCode.Four)
 				end
