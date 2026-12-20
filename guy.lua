@@ -13,7 +13,6 @@ local ANIM_LAND = "1461137417"     -- landing move that triggers the 3 press
 local SKILL_NAME = "Dynamic Entry"
 local COOLDOWN_READY = 20          -- COOLDOWN value (or missing) means ready
 local DAMAGE_DETECT_WINDOW = 0.5   -- how long after a Damage increase animations matter
-local START_PRESS_DELAY = 0.3      -- delay before pressing 4 after the start animation
 
 ------------------------------------------------
 -- STATE
@@ -40,7 +39,6 @@ end
 ------------------------------------------------
 -- BACKPACK CHECK
 ------------------------------------------------
--- Abilities live in the Backpack as Configuration objects, not Tools.
 local function getBackpackItem(itemName)
 	local backpack = player:FindFirstChild("Backpack")
 	if not backpack then return nil end
@@ -54,7 +52,6 @@ local function isDetectionActive()
 	return os.clock() < detectUntil
 end
 
--- Stats folder > Damage NumberValue: any increase re-arms the 0.5s window.
 local function tryHookDamage()
 	if damageHooked then return true end
 
@@ -86,19 +83,16 @@ local function onAnimationPlayed(track)
 	local numericId = string.match(track.Animation.AnimationId, "(%d+)$")
 	if not numericId then return end
 
-	-- Animations only count while the damage-detection window is armed.
 	if not isDetectionActive() then return end
 
 	if numericId == ANIM_START then
-		-- A fresh start cancels any previous pending landing press.
 		waitingForLand = false
 
 		local skill = getBackpackItem(SKILL_NAME)
 		local cooldown = skill and skill:GetAttribute("COOLDOWN")
 
-		-- Missing config, or on cooldown -> press 4 (delayed). Ready -> wait for landing.
 		if not skill or (cooldown ~= nil and cooldown ~= COOLDOWN_READY) then
-			task.delay(START_PRESS_DELAY, function()
+			task.delay(0.3, function()
 				if running then
 					pressKey(Enum.KeyCode.Four)
 				end
@@ -146,7 +140,6 @@ function m.Start()
 		hookCharacter(char)
 	end))
 
-	-- Keep trying to watch Stats > Damage until it's available.
 	task.spawn(function()
 		while running do
 			if tryHookDamage() then return end
