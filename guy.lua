@@ -13,7 +13,7 @@ local ANIM_LAND = "1461137417"     -- landing move that triggers the 3 press
 local SKILL_NAME = "Dynamic Entry"
 local COOLDOWN_READY = 20          -- COOLDOWN value (or missing) means ready
 local DAMAGE_DETECT_WINDOW = 0.5   -- how long after a Damage increase animations matter
-local LAND_PRESS_DELAY = 0.5       -- delay before pressing 3 after the landing animation
+local START_PRESS_DELAY = 0.3      -- delay before pressing 4 after the start animation
 
 ------------------------------------------------
 -- STATE
@@ -96,20 +96,20 @@ local function onAnimationPlayed(track)
 		local skill = getBackpackItem(SKILL_NAME)
 		local cooldown = skill and skill:GetAttribute("COOLDOWN")
 
-		-- Missing config, or on cooldown -> press 4. Ready -> wait for landing.
+		-- Missing config, or on cooldown -> press 4 (delayed). Ready -> wait for landing.
 		if not skill or (cooldown ~= nil and cooldown ~= COOLDOWN_READY) then
-			pressKey(Enum.KeyCode.Four)
+			task.delay(START_PRESS_DELAY, function()
+				if running then
+					pressKey(Enum.KeyCode.Four)
+				end
+			end)
 		else
 			waitingForLand = true
 		end
 	elseif numericId == ANIM_LAND then
 		if waitingForLand then
 			waitingForLand = false
-			task.delay(LAND_PRESS_DELAY, function()
-				if running then
-					pressKey(Enum.KeyCode.Three)
-				end
-			end)
+			pressKey(Enum.KeyCode.Three)
 		end
 	end
 end
